@@ -1,0 +1,280 @@
+"""TeklaPelletCANv2: integracja modulu ESP (most CAN <-> API) z kotlem pelletowym Estyma igneoTouch.
+
+Domyslnie tworzy tylko to, co niezbedne (czujnik polaczenia). Pozostale encje wybierasz w konfiguratorze (Opcje). Karta `custom:teklapelletcan-card`
+(panel 1:1) dziala na danych koordynatora i nie wymaga tworzenia encji."""
+from __future__ import annotations
+
+import json
+import logging
+import asyncio
+import math
+import re
+import time
+from pathlib import Path
+
+import homeassistant.helpers.config_validation as cv
+import voluptuous as vol
+from homeassistant.components import websocket_api
+from homeassistant.components.frontend import add_extra_js_url
+from homeassistant.components.http import StaticPathConfig
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.typing import ConfigType
+
+from .api import TeklaApi, TeklaError, norm_pid
+from .catalog import platform_for
+from .const import CONF_ID, CONF_PIDS, CONF_TOKEN, DOMAIN, URL_BASE, VERSION
+from .coordinator import TeklaCoordinator
+from .diag_sensor import DIAG_KEYS
+
+_LOGGER = logging.getLogger(__name__)
+_PID = vol.All(str, vol.Match(r"^0[xX][0-9A-Fa-f]{1,4}$"))
+
+
+def _finite(v: float) -> float:
+    if not math.isfinite(v):
+        raise vol.Invalid("wartosc musi byc skonczona")
+    return v
+
+
+PLATFORMS = ["binary_sensor", "sensor", "number", "select", "switch", "update"]
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    hass.data.setdefault(DOMAIN, {})
+    www = Path(__file__).parent / "www"
+    await hass.http.async_register_static_paths([StaticPathConfig(URL_BASE, str(www), False)])
+    add_extra_js_url(hass, f"{URL_BASE}/teklapelletcan-card.js?v={VERSION}")   # karta ladowana automatycznie (bez recznego dodawania zasobu)
+    add_extra_js_url(hass, f"{URL_BASE}/teklapelletcan-modern-card.js?v={VERSION}")   # karta "Modern Glass" (poziomo)
+    websocket_api.async_register_command(hass, ws_subscribe)
+    websocket_api.async_register_command(hass, ws_read)
+    websocket_api.async_register_command(hass, ws_write)
+    websocket_api.async_register_command(hass, ws_alarms)
+    websocket_api.async_register_command(hass, ws_alarm_ack)
+    websocket_api.async_register_command(hass, ws_devices)
+    websocket_api.async_register_command(hass, ws_network)
+    hass.services.async_register(DOMAIN, "probe", _probe, supports_response=SupportsResponse.ONLY)
+    hass.services.async_register(DOMAIN, "confirm_alarm", _confirm_alarm, supports_response=SupportsResponse.OPTIONAL)
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    api = TeklaApi(async_get_clientsession(hass), entry.data[CONF_HOST_KEY], entry.data[CONF_TOKEN])
+    coord = TeklaCoordinator(hass, entry, api)
+    await coord.async_config_entry_first_refresh()
+    hass.data[DOMAIN][entry.entry_id] = coord
+    # usun encje, ktorych nie wybrano w konfiguratorze (zostaje czujnik polaczenia)
+    keep = {f"{entry.data[CONF_ID]}_{p}" for p in entry.options.get(CONF_PIDS, [])} | {f"{entry.data[CONF_ID]}_connected", f"{entry.data[CONF_ID]}_update", f"{entry.data[CONF_ID]}_alarm", f"{entry.data[CONF_ID]}_last_alarm"} | {f"{entry.data[CONF_ID]}_diag_{k}" for k in DIAG_KEYS}
+    reg = er.async_get(hass)
+    prefix = f"{entry.data[CONF_ID]}_0x"
+    for e in er.async_entries_for_config_entry(reg, entry.entry_id):
+        if e.unique_id not in keep:
+            reg.async_remove(e.entity_id)
+        elif e.unique_id.startswith(prefix) and platform_for(entry.data, entry.options, e.unique_id[len(prefix) - 2:]) != e.domain:
+            reg.async_remove(e.entity_id)   # PID zmienil platforme (np. zmiana uprawnienia odczyt <-> zapis albo poprawka katalogu): stara encja zostalaby osierocona
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(_reload))
+    return True
+
+
+async def _reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if ok:
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+    return ok
+
+
+CONF_HOST_KEY = "host"
+_PROBE_PIDS = ["0x2001", "0x2002", "0x2105", "0x2106", "0x2107", "0x2108", "0x3729"]
+
+
+async def _timed(name: str, coro) -> dict:
+    t0 = time.monotonic()
+    try:
+        r = await coro
+        return {"ok": True, "ms": round((time.monotonic() - t0) * 1000), "data": r}
+    except TeklaError as e:
+        return {"ok": False, "ms": round((time.monotonic() - t0) * 1000), "code": e.code, "msg": str(e)}
+    except Exception as e:  # noqa: BLE001 - narzedzie diagnostyczne ma nie wyrzucac wyjatkow
+        return {"ok": False, "ms": round((time.monotonic() - t0) * 1000), "code": type(e).__name__, "msg": str(e)}
+
+
+async def _probe(call: ServiceCall) -> dict:
+    """Narzedzie diagnostyczne: odpytuje modul (czas i wynik kazdego punktu API), pokazuje stan koordynatora. Tylko odczyt; nic nie zapisuje do kotla."""
+    out: dict = {"integration": VERSION, "modules": {}}
+    for eid, c in call.hass.data.get(DOMAIN, {}).items():
+        a = c.api
+        state = await _timed("state", a.state())
+        info = await _timed("info", a.info())
+        diag = await _timed("diag", a.diag())
+        extra = [str(p) for p in (call.data.get("pids") or []) if re.fullmatch(r"0x[0-9A-Fa-f]{1,4}", str(p))][:40]   # opcjonalnie: dowolne PID-y do odczytu (tylko odczyt, modul czyta je w tle i odpowiada przy kolejnym zapytaniu)
+        params = await _timed("params", a.params(extra or _PROBE_PIDS))
+        if extra:
+            await asyncio.sleep(4)
+            params = await _timed("params", a.params(extra))
+        log = await _timed("log", a.log())
+        upd = await _timed("update", a.update_info())
+        alm = await _timed("alarms", a.alarms(3))
+        if log.get("ok"):
+            log["data"] = (log["data"] or [])[-40:]
+        out["modules"][eid] = {
+            "title": c.entry.title, "host": a.host, "write_token": bool(c.entry.data.get("write")),
+            "coordinator": {"last_update_success": c.last_update_success, "interval_s": c.update_interval.total_seconds() if c.update_interval else None,
+                            "values": len(c.values), "stats": c.stats, "pids": {k: c.values[k] for k in sorted(c.values)}},
+            "api": {"state": {**state, "data": (len(state["data"]) if state.get("ok") else None)}, "info": info, "diag": diag, "params": params, "update": upd, "alarms": alm, "log": log},
+        }
+    return out
+
+
+def _coord(hass: HomeAssistant, entry_id: str | None) -> TeklaCoordinator | None:
+    items = hass.data.get(DOMAIN, {})
+    if entry_id and entry_id in items:
+        return items[entry_id]
+    return next(iter(items.values()), None) if items else None
+
+
+def _snapshot(c: TeklaCoordinator) -> dict:
+    return {"values": c.values, "connected": bool(c.last_update_success), "level": 0, "name": c.entry.title,
+            "fw": (c.info or {}).get("fw"), "can": (c.info or {}).get("can"), "absent": sorted(c.absent)}
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/devices"})
+@callback
+def ws_devices(hass, connection, msg):
+    connection.send_result(msg["id"], [{"entry_id": i, "name": c.entry.title} for i, c in hass.data.get(DOMAIN, {}).items()])
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/subscribe", vol.Optional("entry_id"): str})
+@callback
+def ws_subscribe(hass, connection, msg):
+    c = _coord(hass, msg.get("entry_id"))
+    if c is None:
+        connection.send_error(msg["id"], "not_found", "Brak skonfigurowanego modułu")
+        return
+
+    @callback
+    def push() -> None:
+        connection.send_message(websocket_api.event_message(msg["id"], _snapshot(c)))
+
+    connection.subscriptions[msg["id"]] = c.async_add_listener(push)
+    connection.send_result(msg["id"])
+    push()
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/read", vol.Required("pids"): [_PID], vol.Optional("entry_id"): str})
+@websocket_api.async_response
+async def ws_read(hass, connection, msg):
+    c = _coord(hass, msg.get("entry_id"))
+    if c is None:
+        connection.send_error(msg["id"], "not_found", "Brak skonfigurowanego modułu")
+        return
+    pids = msg["pids"][:40]
+    vals = await c.read_now(pids)
+    # plaski slownik pid->wartosc (jak dotad) + '_absent': PID-y z zapytania, ktorych kociol nie ma (karty je ukrywaja)
+    connection.send_result(msg["id"], {**vals, "_absent": sorted({p for p in (norm_pid(x) for x in pids) if p} & c.absent)})
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/write", vol.Required("pid"): _PID, vol.Required("value"): vol.All(vol.Coerce(float), _finite), vol.Optional("entry_id"): str})
+@websocket_api.async_response
+async def ws_write(hass, connection, msg):
+    """Zapis parametru z karty: dostępny dla każdego użytkownika HA, o ile konfiguracja integracji ma włączony zapis (Rekonfiguruj). Moduł sam waliduje PID wg modelu i robi odczyt zwrotny."""
+    c = _coord(hass, msg.get("entry_id"))
+    if c is None:
+        connection.send_error(msg["id"], "not_found", "Brak skonfigurowanego modułu")
+        return
+    if not c.entry.data.get("write"):
+        connection.send_error(msg["id"], "read_only", "Zapis jest wyłączony w konfiguracji integracji (Ustawienia → Urządzenia → TeklaPellet → Rekonfiguruj → uprawnienie).")
+        return
+    try:
+        v = await c.async_write(msg["pid"], msg["value"])
+    except TeklaError as e:
+        connection.send_error(msg["id"], e.code or "error", str(e))
+        return
+    connection.send_result(msg["id"], {"value": v})
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/alarms", vol.Optional("entry_id"): str, vol.Optional("n"): vol.All(int, vol.Range(min=1, max=8))})
+@websocket_api.async_response
+async def ws_alarms(hass, connection, msg):
+    """Lista alarmow z modułu (GET /api/alarms?n=N, domyślnie 1 = najnowszy) dla karty; do wpisów dodaje tekst alarmu (alarm_codes.json)."""
+    c = _coord(hass, msg.get("entry_id"))
+    if c is None:
+        connection.send_error(msg["id"], "not_found", "Brak skonfigurowanego modułu")
+        return
+    try:
+        j = await c.api.alarms(msg.get("n", 1))
+    except TeklaError as e:
+        connection.send_error(msg["id"], e.code or "error", str(e))
+        return
+    texts = await hass.async_add_executor_job(_alarm_texts)
+    connection.send_result(msg["id"], {"alarms": [{**a, "text": texts.get(str(a.get("code")), "")} for a in (j.get("alarms") or j.get("list") or [])]})
+
+
+def _alarm_texts() -> dict[str, str]:
+    """Kod alarmu -> tekst panelu (PL) z alarm_codes.json."""
+    return json.loads((Path(__file__).parent / "alarm_codes.json").read_text(encoding="utf-8"))
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/network", vol.Optional("entry_id"): str})
+@websocket_api.async_response
+async def ws_network(hass, connection, msg):
+    """Węzły CAN znane modułowi (GET /api/network: kocioł i ten moduł) dla ekranu SIEĆ karty."""
+    c = _coord(hass, msg.get("entry_id"))
+    if c is None:
+        connection.send_error(msg["id"], "not_found", "Brak skonfigurowanego modułu")
+        return
+    try:
+        j = await c.api.call("GET", "/api/network")
+    except TeklaError as e:
+        connection.send_error(msg["id"], e.code or "error", str(e))
+        return
+    connection.send_result(msg["id"], {"nodes": j.get("nodes") or []})
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/alarm_ack", vol.Optional("entry_id"): str, vol.Required("n"): vol.All(int, vol.Range(min=0, max=19))})
+@websocket_api.async_response
+async def ws_alarm_ack(hass, connection, msg):
+    """Potwierdzenie alarmu z karty (jak przycisk POTWIERDZ w panelu); wymaga wlaczonego zapisu w konfiguracji integracji."""
+    c = _coord(hass, msg.get("entry_id"))
+    if c is None:
+        connection.send_error(msg["id"], "not_found", "Brak skonfigurowanego modułu")
+        return
+    if not c.entry.data.get("write"):
+        connection.send_error(msg["id"], "read_only", "Zapis jest wyłączony w konfiguracji integracji (Ustawienia → Urządzenia → TeklaPellet → Rekonfiguruj → uprawnienie).")
+        return
+    try:
+        j = await c.api.alarm_ack(msg["n"])
+    except TeklaError as e:
+        connection.send_error(msg["id"], e.code or "error", str(e))
+        return
+    await c.async_request_refresh()
+    connection.send_result(msg["id"], {k: v for k, v in j.items() if k != "ok"})
+
+
+async def _confirm_alarm(call: ServiceCall) -> dict:
+    """Usluga `teklapelletcanv2.confirm_alarm`: potwierdza alarm zdalnie (bez pola `n` - najnowszy niepotwierdzony). Wymaga zapisu w konfiguracji integracji i modulu >= 0.5.38."""
+    out: dict = {}
+    for eid, c in call.hass.data.get(DOMAIN, {}).items():
+        if not c.entry.data.get("write"):
+            raise HomeAssistantError("Zapis jest wyłączony w konfiguracji integracji")
+        n = call.data.get("n")
+        if n is None:
+            lst = (await c.api.alarms(8)).get("alarms") or []
+            un = next((a for a in lst if a.get("unconfirmed", not a.get("acked", True))), None)
+            if un is None:
+                out[eid] = {"ok": True, "info": "brak niepotwierdzonych alarmów"}
+                continue
+            n = un["n"]
+        try:
+            out[eid] = await c.api.alarm_ack(int(n))
+        except TeklaError as e:
+            raise HomeAssistantError(f"Moduł nie potwierdził alarmu: {e.code}") from e
+        await c.async_request_refresh()
+    return out

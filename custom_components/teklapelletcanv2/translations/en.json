@@ -1,0 +1,77 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Add PelletCAN module",
+        "description": "Modules on the network are discovered automatically. Otherwise enter its address (IP or name, VPN works too).",
+        "data": {
+          "host": "Module address"
+        }
+      },
+      "pair": {
+        "title": "Pair with {name}",
+        "description": "Enter the device password (same as in the app). Used once; Home Assistant stores a token, not the password. \"Read only\" = sensors and card; \"Read and write\" also lets you change boiler parameters (number/select/switch entities chosen in Options). Change it later via Reconfigure.",
+        "data": {
+          "password": "Device password",
+          "access": "Access"
+        }
+      },
+      "entities": {
+        "title": "Entities",
+        "description": "Pick the boiler parameters to expose as Home Assistant entities (you can skip and add them later in Options or Reconfigure). The panel card works regardless of this choice.",
+        "data": {
+          "pids": "Parameters as entities"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure",
+        "description": "Change the entity selection. Tick \"Change access\" to pair the module again with the device password and switch between read-only and read/write.",
+        "data": {
+          "pids": "Parameters as entities",
+          "change_access": "Change access (pair again)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Cannot connect to the module.",
+      "invalid_auth": "Wrong password.",
+      "locked": "Too many attempts, try again in a minute.",
+      "too_many_clients": "The module already has 8 paired clients.",
+      "api_mismatch": "API version mismatch.",
+      "not_configured": "Module is not configured yet - use the app (Bluetooth) or its service page."
+    },
+    "abort": {
+      "already_configured": "This module is already added.",
+      "cannot_connect": "Cannot connect to the module.",
+      "api_mismatch": "API version mismatch.",
+      "not_configured": "Module is not configured.",
+      "reauth_successful": "Re-paired.",
+      "reconfigure_successful": "Changes saved."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Refresh and entities",
+        "description": "Data refresh interval and the boiler parameters to expose as entities.",
+        "data": {
+          "scan_interval": "Data refresh",
+          "pids": "Parameters as entities",
+          "ota_password": "Device password (for firmware updates from HA)"
+        },
+        "data_description": {
+          "ota_password": "Optional. When set, HA downloads the new firmware from GitHub and pushes it to the module over the LAN (the module needs no internet). Stored in the HA config."
+        }
+      }
+    }
+  },
+  "selector": {
+    "access": {
+      "options": {
+        "read": "Read only",
+        "write": "Read and write"
+      }
+    }
+  }
+}
