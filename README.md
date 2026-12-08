@@ -93,3 +93,5 @@ Integracja i karty były testowane w przeglądarce z atrapą danych i na prawdzi
 ## Powiązane
 
 - Aplikacja na Androida i firmware modułu: osobne repozytoria projektu PelletCAN.
+
+Historia zmian: [CHANGELOG.md](CHANGELOG.md).
