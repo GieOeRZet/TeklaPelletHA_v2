@@ -24,6 +24,10 @@ Karta modern („Modern Glass”):
 |---|---|---|
 | ![Pulpit](img/modern_pulpit.png) | ![Kocioł](img/modern_kociol.png) | ![Nastawy](img/modern_nastawy.png) |
 
+Motyw jasny (`mode: light`):
+
+![Pulpit, motyw jasny](img/modern_pulpit_jasny.png)
+
 Zrzuty pochodzą z podglądu deweloperskiego z danymi przykładowymi, nie z prawdziwego kotła.
 
 ## Wymagania
@@ -40,7 +44,7 @@ Zrzuty pochodzą z podglądu deweloperskiego z danymi przykładowymi, nie z praw
 4. **Ustawienia → Urządzenia i usługi**: moduł pojawia się sam. Jeśli nie, wybierz **Dodaj integrację → PelletCAN** i podaj adres modułu.
 5. Wybierz **Sparuj** i wpisz hasło urządzenia (tylko przy pierwszym połączeniu).
 
-Ręcznie: skopiuj `custom_components/teklapelletcanv2` do `/config/custom_components/` i zrestartuj Home Assistant.
+Ręcznie: skopiuj folder `custom_components/pelletcan` do `/config/custom_components/` i zrestartuj Home Assistant.
 
 ## Uprawnienia: tylko odczyt albo odczyt i zapis
 
@@ -48,11 +52,12 @@ Uprawnienie wybierasz przy dodawaniu integracji i możesz je zmienić w **Rekonf
 
 ## Encje i opcje
 
-- **Połączenie** i **Kocioł (CAN)** – czujniki stanu połączenia z modułem i z kotłem.
-- Pozostałe encje (temperatury, nastawy, przełączniki, tryby) wybierasz sam w opcjach integracji: domyślnie powstaje tylko czujnik połączenia, żeby nie zaśmiecać Home Assistanta.
+- Zawsze powstają: **Połączenie** i **Kocioł (CAN)** (stan modułu i magistrali), **Alarm** i **Ostatni alarm**, **Firmware modułu** (aktualizacja), **Kanał aktualizacji firmware** oraz wersje modułu i integracji.
+- Pozostałe encje (temperatury, nastawy, przełączniki, tryby) wybierasz sam w opcjach integracji, żeby nie zaśmiecać Home Assistanta. Czujniki diagnostyczne modułu są domyślnie wyłączone w rejestrze encji.
 - Parametr, którego kocioł nie ma (zależy od wersji firmware kotła), ma encję w stanie „niedostępna”, a w kartach jest całkowicie ukryty.
+- Gdy kocioł przestaje odpowiadać na dłużej niż ok. 30 s, encje parametrów stają się „niedostępne”, a karty piszą „kocioł nie odpowiada - ostatnie wartości”.
 - Odświeżanie: 2–60 s.
-- **Firmware modułu**: encja aktualizacji pokazuje nową wersję. Instalacja z poziomu Home Assistanta działa w trybie „odczyt i zapis”.
+- **Firmware modułu**: encja aktualizacji pokazuje nową wersję. Żeby ją zainstalować, potrzebujesz trybu „odczyt i zapis” oraz **hasła urządzenia wpisanego w opcjach integracji**: Home Assistant sam pobiera plik i wgrywa go do modułu przez sieć lokalną. Bez hasła aktualizacja się nie uda.
 - **Diagnostyka**: Urządzenie → ⋮ → Pobierz diagnostykę (wersje, RAM, sygnał Wi-Fi, stan magistrali; dane wrażliwe są maskowane).
 
 ## Karty
@@ -78,7 +83,7 @@ type: custom:pelletcan-modern-card
 # mirror: true
 ```
 
-Starsze nazwy typów (`custom:teklapelletcan-card` i `custom:teklapelletcan-modern-card`) nadal działają, więc istniejące dashboardy nie wymagają zmian.
+Starsze nazwy typów (`custom:teklapelletcan-card`, `custom:teklapelletcan-classic-card`, `custom:teklapelletcan-modern-card`) **przestały działać od wersji 0.5.47**. Jeśli masz je na dashboardzie, zmień typ na jeden z powyższych.
 
 Ekrany do opcji `screen`: `home`, `menu`, `config`, `kociol`, `palnik`, `co1`–`co4`, `cwu`, `bufor`, `solary`, `kaskada`, `magazyn`, `alarmy`, `info`, `test_wyjsc`, `statystyki`, `siec`, `internet`, `program`. Dopisek `:nastawy` otwiera listę nastaw danego ekranu, na przykład `cwu:nastawy`.
 
@@ -88,10 +93,14 @@ Poziomy dostępu działają jak w panelu: bez PIN-u widzisz poziom 0, a po wpisa
 
 ## Czego nie sprawdzono
 
-Integracja i karty były testowane w przeglądarce z atrapą danych i na prawdziwym module w Home Assistant, ale nie na każdej wersji firmware kotła. Jeśli coś u Ciebie wygląda inaczej niż na panelu albo brakuje parametru, zgłoś to w [Issues](https://github.com/GieOeRZet/TeklaPelletHA_v2/issues) z opisem wersji kotła i zrzutem ekranu.
+Odczyt danych działa w Home Assistant z prawdziwym modułem i kotłem, a zmiana nastaw i zegara przez moduł została potwierdzona na prawdziwym kotle. **Niepotwierdzone na kotle:** test wyjść, ręczne podanie paliwa, potwierdzanie alarmów (wymaga modułu 0.5.53 lub nowszego) i aktualizacja modułu z Home Assistanta. Pierwszą próbę tych funkcji zrób przy kotle.
+
+Nie sprawdzono też każdej wersji firmware kotła. Jeśli coś u Ciebie wygląda inaczej niż na panelu albo brakuje parametru, zgłoś to w [Issues](https://github.com/GieOeRZet/TeklaPelletHA_v2/issues) z opisem wersji kotła i zrzutem ekranu.
 
 ## Powiązane
 
-- Aplikacja na Androida i firmware modułu: osobne repozytoria projektu PelletCAN.
+- Aplikacja na Androida: [TeklaPelletDROIDv2](https://github.com/GieOeRZet/TeklaPelletDROIDv2).
+- Firmware modułu: [TeklaPelletCANv2_flash](https://github.com/GieOeRZet/TeklaPelletCANv2_flash).
+- Pełna dokumentacja projektu: [TeklaPelletCANv2](https://github.com/GieOeRZet/TeklaPelletCANv2/tree/main/docs/dokumentacja).
 
 Historia zmian: [CHANGELOG.md](CHANGELOG.md).
